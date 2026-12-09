@@ -1,0 +1,443 @@
+#!/usr/bin/python3 -I
+"""review REVIEWER REPO PR KIND: runs one reviewer on one pull request and posts what it said as one GitHub review
+under that reviewer's own account. box/review.md is the rule for every step here; the decision is
+docs/ratify/2026-11-25-audit-reviewers-and-approvals.md, "The one piece of code". It is code because an approval must
+be the reviewer's own verdict: a session that posted approvals would hold every reviewer's token.
+Root, by the lane's sudo: the tokens are root's alone, and the reviewing model runs as its own box user, so nothing it
+can be talked into printing can carry a token.
+Exit 0 approved, 1 findings, 2 refused, 3 cannot run. Only 0 and 1 leave anything on GitHub.
+`review REVIEWER groom` is its second use (review.md, "The second use: a story groomed"): a story packet on standard
+input, the reviewer's answer on standard output, no token read and nothing on GitHub. Exit 0, 2 or 3.
+"""
+import base64
+import errno
+import json
+import os
+import pwd
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+AS_ROOT = os.geteuid() == 0
+if AS_ROOT:     # root's own PATH for git and the reviewer, whatever the caller's was
+    os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+SEAMS = {} if AS_ROOT else os.environ   # a BOX_ variable counts only when the program is not root: in a test
+ROOT = SEAMS.get("BOX_ROOT", "")
+API = SEAMS.get("BOX_GITHUB_API", "https://api.github.com").rstrip("/")
+GIT = SEAMS.get("BOX_GIT_BASE", "https://github.com").rstrip("/")
+# review.md, "Where the work runs": root does the work in a unit of its own; a test only when it names a stand-in
+START = "/usr/bin/systemd-run" if AS_ROOT else SEAMS.get("BOX_SYSTEMD_RUN", "")
+INSIDE = "REVIEW_UNIT" in os.environ    # set by the start below alone: sudo hands on no variable of the caller's
+KINDS = ("first", "follow-up", "final")
+PACKET = 262144     # the most bytes a story packet may have
+HISTORY = 16777216  # the most bytes the history may have in all: about eight times what it has in Dec 2026
+RULINGS = 1048576   # the most bytes of rulings a reviewer is given: sixty times cache-1154's in Dec 2026
+VERDICTS = {"VERDICT: APPROVE": ("APPROVE", 0, "approved"), "VERDICT: FINDINGS": ("COMMENT", 1, "findings")}
+NAME, DIGITS = set("abcdefghijklmnopqrstuvwxyz0123456789-"), set("0123456789")
+
+
+class Stop(Exception):
+    """The run ends here: `code` 2 refused or 3 cannot run, `why` for the one line, `errors` the reviewer's own."""
+
+    def __init__(self, code, why, errors=""):
+        self.code, self.why, self.errors = code, why, errors
+
+
+def github(token, path, post=None):
+    """One GitHub request as the reviewer; returns the answer's text. Anything but a 200 is cannot run."""
+    request = urllib.request.Request(API + path, data=json.dumps(post).encode() if post else None, headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json", "User-Agent": "review"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as answer:
+            if answer.status == 200:
+                return answer.read().decode(errors="replace")
+            status = answer.status
+    except OSError as e:    # no answer at all, or an answer urllib raises for (it has a `code`)
+        status = getattr(e, "code", type(e).__name__)
+    raise Stop(3, "GitHub answered %s to %s" % (status, path.partition("?")[0]))
+
+
+def pull_request(token, path):
+    """(state, head commit, whether the head is in the base's own repository, that repository's `private` or
+    `public`, the base branch's name) of the pull request at PATH. Public unless GitHub says private: the briefs
+    then keep details off it."""
+    doc = json.loads(github(token, path))
+    head, ours = doc["head"], doc["base"]["repo"]
+    # a fork that was deleted has no head repository at all: not ours either
+    return (doc["state"], head["sha"], (head["repo"] or {}).get("full_name") == ours["full_name"],
+            "private" if ours.get("private") is True else "public", doc["base"]["ref"])
+
+
+def our_own(token, base, owner, item, asked):
+    """Whether a review or comment is our own (review.md, "What record.md holds"). ASKED keeps GitHub's answer for
+    each login, so a login is asked once in a run."""
+    user, app = item.get("user") or {}, item.get("performed_via_github_app") or {}
+    if user.get("type") == "Bot":   # an App vouches for its own bot only: a person can be handed an App's sign-in
+        return (app.get("owner") or {}).get("login") == owner
+    if user.get("type") != "User":  # an author GitHub no longer has
+        return False
+    login = user["login"]
+    if login not in asked:
+        asked[login] = json.loads(github(token, "%s/collaborators/%s/permission" % (base, login))).get("permission")
+    return asked[login] in ("admin", "write")
+
+
+def record(token, base, pr, owner, visibility):
+    """record.md: the repository's visibility, then the pull request's reviews and comments that are our own, as one
+    text, oldest first, each under its author's login. No outsider's text reaches the reviewer through it."""
+    entries, asked = [], {}
+    for path, when in (("/pulls/%s/reviews", "submitted_at"), ("/issues/%s/comments", "created_at")):
+        page = 1
+        while True:
+            items = json.loads(github(token, "%s%s?per_page=100&page=%d" % (base, path % pr, page)))
+            entries += [(i.get(when) or "", i["user"]["login"], i.get("body") or "")
+                        for i in items if our_own(token, base, owner, i, asked)]
+            if len(items) < 100:    # a short page is the last one
+                break
+            page += 1
+    return "Repository: %s\n\n" % visibility + "".join(
+        "## %s, %s\n\n%s\n\n" % (login, when, body) for when, login, body in sorted(entries))
+
+
+def bare(line):
+    """LINE as step 7 reads it for the split on a public repository: its letters a to z and its colons alone, the
+    colons in front dropped, in lower case. So a slip in the marker's form cannot post what stands below it."""
+    return "".join(c for c in line if c.isascii() and c.isalpha() or c == ":").lstrip(":").lower()
+
+
+def checkout(token, url, head, since, folder):
+    """Makes FOLDER a git work tree with HEAD at the commit HEAD and returns two texts as git prints them, from
+    the merge base SINCE to HEAD: the pull request's diff, and the diff of the files it deletes whole. git makes
+    them, not GitHub: GitHub refuses its own diff for a pull request over 20,000 lines or 300 files, and no rule
+    of ours sets such a limit (on Dec 7 2026 cache#1184, a deletion of 42,891 lines, could not be reviewed). -D: a
+    file deleted whole is its header alone in the first, or no reviewer could hold it; the second is the old text
+    of exactly those files, as a file, because two of the seats have no tool that runs a command (on Dec 8 a seat
+    told to run `git show` for it lost its run). The token reaches git in its environment only, so it is in no
+    argument and in no file of the work tree the reviewer reads."""
+    basic = base64.b64encode(("x-access-token:" + token).encode()).decode()
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraheader",
+               GIT_CONFIG_VALUE_0="Authorization: Basic " + basic)
+    said = []
+    for words in (["init", "-q", folder], ["-C", folder, "fetch", "-q", "--depth", "1", url, head, since],
+                  ["-C", folder, "checkout", "-q", "--detach", head], ["-C", folder, "diff", "-D", since, head],
+                  ["-C", folder, "diff", "--diff-filter=D", since, head]):
+        done = subprocess.run(["git"] + words, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        if done.returncode != 0:
+            raise Stop(3, "git could not check out %s or make its diff" % head[:12])
+        said.append(done.stdout.decode(errors="replace"))
+    return said[-2:]
+
+
+def kept(path):
+    """What a file of root's holds, without the white space around it; nothing when it cannot be read."""
+    try:
+        with open(ROOT + path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def tell(who, worked):
+    """The owner's alert on each reviewer (box.md, box-alarm): whether WHO's tool worked just now, said to the
+    box's one alarm route, which pings that reviewer's check up or down. Whatever becomes of the call, the run
+    goes on as without it: an alert that cannot be sent must never cost a review."""
+    try:
+        subprocess.run([ROOT + "/opt/harness/bin/box-alarm", "reviewer", who.pw_name, "up" if worked else "down"],
+                       env={"PATH": os.environ.get("PATH", "")}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run(argv, seconds, folder, who, sign_in):
+    """Runs the reviewer in FOLDER as the box user WHO, with no input and none of the program's environment but its
+    PATH, and with the row's SIGN_IN ({} for a row without one) as the one variable beside the four; returns (its exit
+    code, or None past the limit; what it printed; its error text). It gets its own process
+    group, so one past its limit is stopped with everything it started."""
+    as_user = {}
+    if AS_ROOT:     # only root can change user and hand the folder over; a test keeps its own
+        as_user = {"user": who.pw_uid, "group": who.pw_gid, "extra_groups": os.getgrouplist(who.pw_name, who.pw_gid)}
+        for top, folders, files in os.walk(folder):
+            for name in folders + files:
+                os.lchown(os.path.join(top, name), who.pw_uid, who.pw_gid)
+        os.lchown(folder, who.pw_uid, who.pw_gid)   # last: until here the folder is root's and closed to that user
+    env = {"HOME": who.pw_dir, "USER": who.pw_name, "LOGNAME": who.pw_name, "PATH": os.environ.get("PATH", "")}
+    env.update(sign_in)
+    try:
+        child = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True, **as_user)
+    except OSError:
+        tell(who, False)    # a tool that cannot be started is a reviewer that is down
+        raise
+    try:
+        out, err = child.communicate(timeout=seconds)
+        tell(who, child.returncode == 0)    # exit 0 is a live reviewer whatever it printed: a refusal, findings
+        return child.returncode, out, err
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        out, err = child.communicate()
+        tell(who, False)
+        return None, out, err
+
+
+def box_user(row, name):
+    try:
+        return pwd.getpwnam(row["user"])
+    except KeyError:
+        raise Stop(3, "the table's user for %s is not a user of this machine" % name) from None
+
+
+def unit(names, packet):
+    """The same names once more as a transient unit of the system, because the caller's root is confined by the
+    caller's own unit (a lane's cannot chown or write the system). The names were checked; they and the packet are
+    all that is handed on. Its /tmp is its own and goes with it: a unit that is stopped never reaches the removal
+    of the reviewer's folder. -> the unit's code."""
+    feed = {"stdin": subprocess.DEVNULL} if packet is None else {"input": packet}
+    done = subprocess.run([START, "--wait", "--collect", "--pipe", "--quiet", "-p", "MemoryMax=4G", "-p",
+                           "RuntimeMaxSec=7200", "-p", "PartOf=harness.target", "-p", "PrivateTmp=yes",
+                           "--setenv=REVIEW_UNIT=1", "--", os.path.abspath(__file__)] + names, **feed)
+    if 10 <= done.returncode <= 13:     # the unit's own ends; any other is systemd-run's and is never read as findings
+        return done.returncode - 10
+    raise Stop(3, "the unit ended %s" % done.returncode)
+
+
+def opened(path):
+    """PATH as an open descriptor, every part of it opened from the one before, from the root, with no link
+    followed: a part in the middle that is a link would else be followed, whatever the last part's flag."""
+    fd = os.open(ROOT or "/", os.O_RDONLY | os.O_DIRECTORY)
+    for part in path.strip("/").split("/"):
+        try:
+            fd, above = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), fd
+        except OSError:
+            os.close(fd)
+            raise
+        os.close(above)
+    return fd
+
+
+def ruled(repo, pr, kind):
+    """rulings.md: the review orchestrator's rulings for this pull request, for a follow-up or final reviewer. On a
+    public repository the rulings comment holds only the "fix it" lines, so without this file a reviewer cannot
+    know that a finding was ruled against and raises it again every round (review.md step 4). Never for the kind
+    first: a round-1 reviewer sees no other reviewer's findings. The file is a session's: it is read as data, a
+    regular file only, opened with no link followed, and one over the size is not given at all."""
+    if kind == "first":
+        return b""
+    try:
+        fd = opened("/srv/audit-orch/runs/%s-%s/rulings.md" % (repo, pr))
+    except OSError:
+        return b""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b""
+        with open(fd, "rb", closefd=False) as f:
+            text = f.read(RULINGS + 1)
+    finally:
+        os.close(fd)
+    return text if len(text) <= RULINGS else b""
+
+
+def take(fd, dest, seen):
+    """What the open descriptor FD is, into DEST: a regular file as it is, a folder with what lies below it. A
+    name below a folder is opened from that folder's own descriptor with no link followed, and what it is is
+    asked of the opened thing, never of a name put together again: a folder swapped for a link while the copy
+    runs is not entered, and nothing outside the listed paths rides in (review.md, The history). The bytes are
+    counted as they are copied, so a file that grows meanwhile is no way past the cap. SEEN counts [files, bytes,
+    the newest file's time]. Closes FD."""
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            os.mkdir(dest)
+            for name in sorted(os.listdir(fd)):
+                try:
+                    below = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENXIO):    # a link; a socket: neither is copied
+                        continue
+                    raise
+                take(below, "%s/%s" % (dest, name), seen)
+        elif stat.S_ISREG(info.st_mode):
+            with open(fd, "rb", closefd=False) as f, open(dest, "wb") as out:
+                while block := f.read(min(1 << 20, HISTORY + 1 - seen[1])):
+                    seen[1] += len(block)
+                    if seen[1] > HISTORY:
+                        raise Stop(3, "the history is over %d bytes" % HISTORY)
+                    out.write(block)
+            seen[0], seen[2] = seen[0] + 1, max(seen[2], info.st_mtime)
+    finally:
+        os.close(fd)
+
+
+def history(paths, to):
+    """The history a peer groomer reads, copied whole or not at all: a listed path that cannot be read stops the
+    run, so every peer gets the same history or none (the owner's rule 3 of Dec 5 2026). -> the line for standard
+    error, with the time of the newest file, so that a history nobody has kept is seen."""
+    seen = [0, 0, 0]
+    os.mkdir(to)
+    for name, path in paths.items():
+        try:
+            take(opened(path), "%s/%s" % (to, name), seen)
+        except OSError:
+            raise Stop(3, "the history's %s cannot be read" % path) from None
+    newest = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seen[2])) if seen[0] else "none"
+    return "history: %d files, newest %s" % (seen[0], newest)
+
+
+def detail(repo, pr):
+    """The third use (review.md): what this pull request's reviewers kept off a public repository, printed for
+    the lane that must fix it. No token, no GitHub, no reviewer, nothing written, and no unit of its own: the
+    store's files are root's, and reading them needs none of what a lane's unit withholds."""
+    if not repo or set(repo) - NAME or not 1 <= len(pr) <= 7 or set(pr) - DIGITS:
+        raise Stop(2, "a name is not a repository or a pull request number")
+    folder, texts = "%s/var/lib/box/review/%s/%s" % (ROOT, repo, pr), []
+    try:
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) and not os.path.islink(folder) else ():
+            if stat.S_ISREG(os.lstat("%s/%s" % (folder, name)).st_mode):
+                with open(os.open("%s/%s" % (folder, name), os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+                    texts.append((name, f.read()))
+    except OSError as e:    # all is read before any is printed: a file that cannot be read prints none
+        raise Stop(3, "the private text of %s#%s cannot be read (%s)" % (repo, pr, type(e).__name__)) from None
+    if not texts:
+        print("review: nothing private is kept for %s#%s" % (repo, pr))
+    for name, text in texts:
+        sys.stdout.buffer.write(b"== " + name.encode() + b"\n" + text + (b"" if text.endswith(b"\n") else b"\n"))
+    return 0
+
+
+def groom(name):
+    """The second use: runs the reviewer NAME on the packet from standard input and prints its answer."""
+    with open(ROOT + "/opt/harness/review/reviewers.json") as f:
+        table = json.load(f)
+    row = table["reviewers"].get(name)
+    if row is None or "sign-in" in row:     # with a sign-in it would hold the lanes' account over a caller's text
+        raise Stop(2, "the name is not a reviewer of the table that has no sign-in")
+    # standard input, never a path: a file root opened for the caller would come back to it in the answer
+    packet = sys.stdin.buffer.read(PACKET + 1)
+    if not packet.strip() or len(packet) > PACKET:
+        raise Stop(2, "the packet on standard input is empty or over %d bytes" % PACKET)
+    if START and not INSIDE:
+        return unit([name, "groom"], packet)
+    who = box_user(row, name)
+    folder = tempfile.mkdtemp(dir=ROOT + "/tmp")    # mode 0700: closed to every other user
+    try:
+        shutil.copyfile(ROOT + "/opt/harness/review/brief-groom.md", folder + "/brief.md")
+        with open(folder + "/story.md", "wb") as f:
+            f.write(packet)
+        if name in table.get("history", {}).get("readers", ()):
+            print(history(table["history"]["paths"], folder + "/history"), file=sys.stderr, flush=True)
+        code, answer, errors = run(row["run"], row["seconds"], folder, who, {})
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    if code != 0 or not answer.strip():
+        why = "ran past its %s seconds" % row["seconds"] if code is None else "ended %s with no answer" % code
+        raise Stop(3, "%s %s" % (name, why), "\n".join(errors.splitlines()[-5:] + [""]))
+    sys.stdout.write(answer)
+    return 0
+
+
+def main(names):
+    if names[1:] == ["groom"]:
+        return groom(names[0])
+    if len(names) == 3 and names[2] == "private":
+        return detail(*names[:2])     # (`private` is a name of this function's own, below)
+    if len(names) != 4:
+        raise Stop(2, "it takes four names: REVIEWER REPO PR KIND")
+    name, repo, pr, kind = names
+    with open(ROOT + "/opt/harness/review/reviewers.json") as f:
+        table = json.load(f)
+    row = table["reviewers"].get(name)
+    if row is None or not repo or set(repo) - NAME or not 1 <= len(pr) <= 7 or set(pr) - DIGITS or kind not in KINDS:
+        raise Stop(2, "a name is not a reviewer of the table, a repository, a pull request number or a kind")
+    if START and not INSIDE:
+        return unit(names, None)
+    token = kept("/etc/harness/reviewer-tokens/" + name)
+    if not token:
+        raise Stop(3, "no token for %s" % name)
+    # a tool signed in from a file of root's, read at each run so that an account switch is followed (review.md)
+    sign_in = {row["sign-in"]["env"]: kept(row["sign-in"]["file"])} if "sign-in" in row else {}
+    if "" in sign_in.values():
+        raise Stop(3, "no sign-in for %s" % name)
+    base = "/repos/%s/%s" % (table["owner"], repo)
+    pull = "%s/pulls/%s" % (base, pr)
+    state, head, ours, visibility, onto = pull_request(token, pull)
+    if state != "open":
+        raise Stop(2, "%s#%s is not open" % (repo, pr))
+    if not ours:
+        raise Stop(2, "the head of %s#%s is in another repository" % (repo, pr))
+
+    who = box_user(row, name)
+    saved = "%s/var/lib/box/review/%s/%s" % (ROOT, repo, pr)     # root's alone; a folder for each pull request
+    earlier = sorted((e.stat().st_mtime, e.name, e.path) for e in os.scandir(saved)) if os.path.isdir(saved) else []
+
+    folder = tempfile.mkdtemp(dir=ROOT + "/tmp")    # mode 0700: closed to every other user
+    try:
+        since = json.loads(github(token, "%s/compare/%s...%s" % (base, onto, head)))["merge_base_commit"]["sha"]
+        patch, deleted = checkout(token, "%s/%s/%s.git" % (GIT, table["owner"], repo), head, since, folder + "/repo")
+        for file, text in (("diff.patch", patch), ("deleted.patch", deleted),
+                           ("record.md", record(token, base, pr, table["owner"], visibility)),
+                           ("private.md", "".join("## %s\n\n%s\n" % (n, open(p).read()) for _, n, p in earlier))):
+            with open("%s/%s" % (folder, file), "w") as f:
+                f.write(text)
+        with open(folder + "/rulings.md", "wb") as f:
+            f.write(ruled(repo, pr, kind))
+        shutil.copyfile("%s/opt/harness/review/brief-%s.md" % (ROOT, kind), folder + "/brief.md")
+        os.mkdir(folder + "/rules")
+        for path in table["rules"]:
+            copy = shutil.copytree if os.path.isdir(ROOT + path) else shutil.copyfile
+            copy(ROOT + path, "%s/rules/%s" % (folder, os.path.basename(path.rstrip("/"))))
+        code, review, errors = run(row["run"], row["seconds"], folder, who, sign_in)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)   # the reviewer's user owned it: rmtree follows no link out of it
+
+    # a model talked into printing its environment would have its account's token posted for it (review.md step 6)
+    if any(value in review + "\n" + errors for value in sign_in.values()):
+        raise Stop(3, "%s printed its sign-in" % name)
+    lines = [line.rstrip() for line in review.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    if code != 0 or not lines or lines[-1] not in VERDICTS:
+        why = "ran past its %s seconds" % row["seconds"] if code is None else "ended %s with no verdict" % code
+        raise Stop(3, "%s %s" % (name, why), "\n".join(errors.splitlines()[-5:] + [""]))
+    event, code, word = VERDICTS[lines.pop()]
+    marks = [n for n, line in enumerate(lines)
+             if line == "PRIVATE:" or visibility == "public" and bare(line).startswith("private:")]
+    cut = marks[0] if marks else len(lines)
+    below = cut + 1 if lines[cut:cut + 1] == ["PRIVATE:"] else cut  # a split line of another form is kept, private
+    starts = [n for n, line in enumerate(lines[:cut]) if line == "REVIEW:"]
+    # review.md step 7: without the line the working text cannot be told from the review; with one below the
+    # split, the split is a draft's and what stands above it is not the review
+    if not starts or "REVIEW:" in lines[cut:]:
+        raise Stop(3, "the review of %s has no REVIEW: line above the split, or has one below it" % name)
+    public, private = "\n".join(lines[starts[-1] + 1:cut]).strip(), "\n".join(lines[below:]).strip()
+    if not public:
+        raise Stop(3, "the review of %s has no public text" % name)
+
+    state, now = pull_request(token, pull)[:2]
+    if state != "open" or now != head:
+        raise Stop(3, "%s#%s was closed or its head moved during the review" % (repo, pr))
+    if private:
+        os.makedirs(saved, mode=0o700, exist_ok=True)
+        path = "%s/%s-%s.md" % (saved, name, head[:12])
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(private + "\n")
+    github(token, pull + "/reviews", post={"commit_id": head, "event": event, "body": public})
+    print("review: %s: %s#%s at %s by %s" % (word, repo, pr, head[:12], name))
+    return code
+
+
+if __name__ == "__main__":
+    plus = 10 if INSIDE else 0      # inside the unit every end is 10 to 13, which no end of systemd-run itself is
+    try:
+        sys.exit(plus + main(sys.argv[1:]))
+    except Stop as stop:
+        print("review: %s: %s" % ("refused" if stop.code == 2 else "cannot run", stop.why))
+        sys.stderr.write(stop.errors)
+        sys.exit(plus + stop.code)
+    except Exception as e:  # review.md: any other failure is "cannot run"; the post is the last step, so nothing is up
+        print("review: cannot run: %s" % type(e).__name__)
+        sys.exit(plus + 3)

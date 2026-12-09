@@ -1,0 +1,104 @@
+{
+ "owner": "fosterstack",
+ "rules": [
+  "/opt/harness/agents/rules.md",
+  "/usr/local/src/ops/docs/ratify",
+  "/usr/local/src/ops/harness/ratify-index.md"
+ ],
+ "history": {
+  "readers": [
+   "gpt",
+   "grok",
+   "grok-fast"
+  ],
+  "paths": {
+   "owner": "/home/orchestrator/advisor/history",
+   "ratify": "/usr/local/src/ops/docs/ratify",
+   "ratify-index.md": "/usr/local/src/ops/harness/ratify-index.md"
+  }
+ },
+ "reviewers": {
+  "gpt": {
+   "user": "rev-gpt",
+   "seconds": 3600,
+   "run": [
+    "codex",
+    "exec",
+    "-s",
+    "read-only",
+    "--skip-git-repo-check",
+    "-c",
+    "web_search=\"disabled\"",
+    "Read brief.md in this folder and do what it says."
+   ]
+  },
+  "grok": {
+   "user": "rev-grok",
+   "seconds": 3600,
+   "run": [
+    "grok",
+    "--model",
+    "grok-4.7",
+    "--disable-web-search",
+    "--tools",
+    "read_file,grep,list_dir",
+    "--sandbox",
+    "strict",
+    "-p",
+    "Read brief.md in this folder and do what it says."
+   ]
+  },
+  "grok-fast": {
+   "user": "rev-grok",
+   "seconds": 3600,
+   "run": [
+    "grok",
+    "--model",
+    "grok-4.7-build-fast",
+    "--disable-web-search",
+    "--tools",
+    "read_file,grep,list_dir",
+    "--sandbox",
+    "strict",
+    "-p",
+    "Read brief.md in this folder and do what it says."
+   ]
+  },
+  "gemini": {
+   "user": "rev-gemini",
+   "seconds": 5400,
+   "run": [
+    "sh",
+    "-c",
+    "exec \"$@\" <brief.md 3</etc/harness/gemini-api-key",
+    "gemini-seat",
+    "/opt/harness/bin/gemini-seat.py",
+    "--worktree",
+    ".",
+    "--model",
+    "gemini-3.1-pro-preview",
+    "--effort",
+    "high",
+    "--usage-out",
+    "/dev/null"
+   ]
+  },
+  "claude": {
+   "user": "rev-claude",
+   "sign-in": {
+    "env": "CLAUDE_CODE_OAUTH_TOKEN",
+    "file": "/etc/harness/setup-token"
+   },
+   "seconds": 3600,
+   "run": [
+    "claude",
+    "-p",
+    "Read brief.md in this folder and do what it says.",
+    "--model",
+    "opus",
+    "--tools",
+    "Read,Grep,Glob"
+   ]
+  }
+ }
+}
