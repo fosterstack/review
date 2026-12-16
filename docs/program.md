@@ -14,8 +14,7 @@ model can be talked into printing can carry a GitHub token, and no reviewer can 
 
 - REVIEWER: a name in the table (see "The table").
 - REPO: a repository of the table's owner, lower-case letters, digits and dashes. PR: one to seven digits.
-- KIND: first, follow-up or final. It chooses the brief, the file `brief-KIND.md` in the table's briefs folder,
-  and nothing else.
+- KIND: first, follow-up or final. It chooses the brief, the file `brief-KIND.md` in the table's briefs folder.
 
 It takes these four names, and after them at most the word `list`: `review REVIEWER REPO PR KIND list < FILE`.
 With that word it reads standard input, never a path, at most 262,144 bytes, and writes it unread as `runner.md`
@@ -31,7 +30,7 @@ The caller's root may be confined: started by sudo from a unit that keeps few ca
 read-only, the program could not hand its folder to the reviewer's user or save a private part. So the program
 does its work in a unit of its own:
 
-1. Started, it checks what step 1 of its use checks, the names and the row, and refuses there. For the grooming
+1. Started, it checks what step 1 of its use checks, the names and the row, and refuses there. For the second
    use it also reads the packet and refuses one that is empty or too long (step 2 of that use), so a refused call
    starts no unit.
 2. Then it starts itself once more, with the same names, as a transient unit of the system: `systemd-run --wait
@@ -40,7 +39,7 @@ does its work in a unit of its own:
    private parts included, lies in a /tmp of the unit's own that goes with the unit, so step 11 holds whatever
    happened) and each property the table lists under "unit" (for example a `PartOf=` that stops it with the
    rest of the installation). The unit has root's own powers and none of the caller's mounts. Standard output
-   and error are the caller's, and the packet of the grooming use is handed to the unit on its standard input, so
+   and error are the caller's, and the packet of the second use is handed to the unit on its standard input, so
    the packet, the one line and the reviewer's error lines pass unchanged. Nothing else of the caller reaches the
    unit: no environment and no word beyond the names.
 3. Inside the unit the program finds the variable `REVIEW_UNIT` (set with `--setenv` at that start and by nothing
@@ -65,7 +64,7 @@ FOLDER, "store": FOLDER, "rulings": PATH PATTERN, "alarm": PROGRAM}, "unit": [PR
 - The model, the read-only switch and the web-search-off switch are words of ARGV. The program never changes ARGV.
 - "bots" are the logins of the organisation's own Apps' bots, the authors of its automated pull requests (see
   "What record.md holds"); a table without it names none.
-- "login" is the seat's own GitHub account (two seats of one account carry the same): the rows' logins are the
+- "login" is the reviewer's own GitHub account (two rows of one account carry the same): the rows' logins are the
   whole list of reviewers for step 10's clearing, and a row without one is cleared by nobody and clears nothing.
 - "paths": "tokens" is the folder of the token files, one for each reviewer; "briefs" the folder of the brief
   files; "store" the folder where private parts are kept (step 9); "rulings" the path of a pull request's
@@ -118,7 +117,7 @@ changed sign-in is followed with no restart. While it runs, that reviewer's proc
    exit, or ran past its time limit. One call, at most 20 seconds, with nothing of its output kept; whatever
    becomes of it (missing, failing, still running at its limit) the run goes on exactly as without it. Nothing
    else the program stops on is a sign of the reviewer, and sends nothing: GitHub's answers, a token or sign-in
-   that is missing, a pull request closed meanwhile, the history of a grooming. The grooming use does the same
+   that is missing, a pull request closed meanwhile, the history of the second use. The second use does the same
    at its step 4.
 6. Never passes a sign-in on. For a row with a sign-in, before anything the reviewer printed or its error text
    is read, saved, relayed or posted: if the sign-in's value stands anywhere in either, however the reviewer
@@ -156,7 +155,7 @@ changed sign-in is followed with no restart. While it runs, that reviewer's proc
     Only a reviewer clears a request for changes. A `follow-up` or `final` run that approves first dismisses every
     review that is still a request for changes of one of the table's reviewers (its logins), among the reviews
     listed for record.md at step 4 (so never one that came while the reviewer ran), with a message naming the
-    seat, and then posts its approval. Every one, also a request behind a newer review of the same author: one
+    reviewer, and then posts its approval. Every one, also a request behind a newer review of the same author: one
     left behind would stand for ever, and dismissing one its author's later approval replaced harms nothing. It
     never dismisses its own account's request (its approval replaces that), or anyone's whose login is not in
     the table.
@@ -201,7 +200,7 @@ asked, also one who wrote through an App of the organisation: anyone can be hand
 App alone proves nothing about a person. This holds on every repository, private ones too.
 
 Round 1 is blind: on a `first` run, of the organisation's own only a bot's and an admin's words are kept, and
-`private.md` is empty. A reviewer's account is no admin, so no reviewer's text of an earlier seat or an earlier
+`private.md` is empty. A reviewer's account is no admin, so no reviewer's text of an earlier run or an earlier
 round reaches a round-1 reviewer through the program.
 
 ## How it ends

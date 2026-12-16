@@ -473,12 +473,12 @@ def main(names):
         path = "%s/%s-%s.md" % (saved, name, head[:12])
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(private + "\n")
-    # Only a reviewer clears a request for changes: a later seat that approves dismisses every
+    # Only a reviewer clears a request for changes: a later reviewer that approves dismisses every
     # listed request of the table's reviewers, its logins, never its own account's (its approval replaces that),
     # never another person's. Every one, also behind a newer review of its author: one left would stand for ever.
-    # Before the approval: a dismissal GitHub refuses is cannot run, with no approval.
-    ours = {seat.get("login") for seat in table["reviewers"].values()} - {None, row.get("login")}
-    if event == "APPROVE" and kind != "first":
+    # A row with no login clears nothing. Before the approval: a dismissal GitHub refuses is cannot run.
+    ours = {other.get("login") for other in table["reviewers"].values()} - {None, row.get("login")}
+    if event == "APPROVE" and kind != "first" and row.get("login"):
         for login, review_id in requests:
             if login in ours:
                 github(token, "%s/reviews/%s/dismissals" % (pull, review_id), method="PUT", post={

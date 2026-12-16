@@ -2304,6 +2304,16 @@ class Clearing(Review):
     def state(self, number):
         return [r["state"] for r in self.pull.reviews + self.pull.during if r["id"] == number][0]
 
+    def test_a_row_with_no_login_clears_nothing_and_dismisses_no_request_of_another_row(self):
+        self.table(logins={"birch": "birch-account"})
+        self.pull.logins = {TOKENS["alder"]: "alder-account"}
+        self.stand(self.past(101, "birch-account", "CHANGES_REQUESTED", 1))
+        for kind in ("follow-up", "final"):
+            with self.subTest(kind=kind):
+                self.ends(self.review(kind=kind), 0)
+                self.only_a_post("APPROVE")
+                self.assertEqual(self.state(101), "CHANGES_REQUESTED")
+
     # A: findings are a request for changes
 
     def test_findings_are_posted_as_a_request_for_changes_for_every_kind_with_the_same_body_and_head(self):
@@ -3039,16 +3049,17 @@ class Groom(Review):
 
     def swapping(self, folders, secret, stop):
         """Until STOP is set, each of FOLDERS in turn is moved aside, a link to SECRET put at its name, taken away
-        and the folder put back."""
+        and the folder put back; each completed swap is counted in self.swaps."""
         while not stop.is_set():
             for number, folder in enumerate(folders):
-                aside = "%sdata/aside%d" % (self.root, number)
+                aside = "%s/data/aside%d" % (self.root, number)
                 try:
                     os.rename(folder, aside)
                     os.symlink(secret, folder)
                     time.sleep(0.002)
                     os.unlink(folder)
                     os.rename(aside, folder)
+                    self.swaps += 1
                     time.sleep(0.002)
                 except OSError:
                     pass
@@ -3063,7 +3074,7 @@ class Groom(Review):
         self.put("data/secret/secret.txt", MARKER.encode() + b"\n")
         swapped = [self.root / ("data/history/owner/d%d" % d) for d in (5, 15, 25)]
         secret = str(self.root / "data/secret")
-        bad = []
+        bad, self.swaps = [], 0
         for run in range(20):
             stop = threading.Event()
             thread = threading.Thread(target=self.swapping, args=([str(w) for w in swapped], secret, stop))
@@ -3077,13 +3088,14 @@ class Groom(Review):
                     if os.path.islink(folder):
                         os.unlink(folder)
                     if not os.path.lexists(folder):
-                        os.rename("%sdata/aside%d" % (self.root, number), folder)
+                        os.rename("%s/data/aside%d" % (self.root, number), folder)
             leaked = MARKER in p.stdout + p.stderr
             for folder, _, names in os.walk(self.files):
                 for name in names:
                     leaked = leaked or MARKER.encode() in (Path(folder) / name).read_bytes()
             if leaked or p.returncode not in (0, 3):
                 bad.append((run, p.returncode, leaked))
+        self.assertGreater(self.swaps, 0, "no folder was ever swapped, so the test proved nothing")
         self.assertEqual(bad, [], "runs (number, exit, marker found) that went wrong")
 
     def test_a_file_that_grows_while_it_is_copied_is_no_way_past_the_16777216_cap(self):
