@@ -1,0 +1,29 @@
+{
+  "owner": "example-org",
+  "bots": ["example-automation[bot]"],
+  "rules": ["/etc/review/rules.md"],
+  "paths": {
+    "tokens": "/etc/review/tokens",
+    "briefs": "/etc/review/briefs",
+    "store": "/var/lib/review/private",
+    "rulings": "/var/lib/review/rulings/REPO-PR/rulings.md",
+    "alarm": "/usr/local/bin/reviewer-alarm"
+  },
+  "unit": ["PartOf=example.target"],
+  "reviewers": {
+    "alder": {
+      "user": "review-alder",
+      "login": "example-alder",
+      "seconds": 1800,
+      "run": ["alder-cli", "--read-only", "--no-web-search", "Read brief.md in this folder and do what it says."]
+    },
+    "birch": {
+      "user": "review-birch",
+      "login": "example-birch",
+      "seconds": 1800,
+      "run": ["birch-cli", "--tools", "read,search", "Read brief.md in this folder and do what it says."],
+      "sign-in": {"env": "BIRCH_SIGN_IN", "file": "/etc/review/birch-sign-in"}
+    }
+  },
+  "history": {"readers": ["alder"], "paths": {"background": "/var/lib/review/background"}}
+}
