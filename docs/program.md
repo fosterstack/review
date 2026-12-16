@@ -198,9 +198,8 @@ own in the record), an author GitHub no longer has. A bot is never asked for a p
 asked, also one who wrote through an App of the organisation: anyone can be handed an App's user sign-in, so the
 App alone proves nothing about a person. This holds on every repository, private ones too.
 
-On a `first` run, of the organisation's own only a bot's and an admin's words are kept, and `private.md` is
-empty. A reviewer's account is no admin, so no reviewer's text reaches the reviewer of a `first` run through
-the program.
+On a `first` run, the program keeps only text from the organisation's bots and admins, and leaves `private.md`
+empty. A reviewer's account is no admin, so the program passes on no earlier review to that run.
 
 ## How it ends
 
