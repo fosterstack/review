@@ -99,12 +99,10 @@ changed sign-in is followed with no restart. While it runs, that reviewer's proc
      file's name (empty when there are none);
    - `rulings.md`: for the kinds follow-up and final the bytes of the pull request's rulings file (the table's
      "rulings" path), when that is a regular file of at most 1 MiB, opened from the root with no link followed;
-     and else, and always for the kind first, an empty file. A round-1 reviewer sees no other reviewer's
-     findings. A later reviewer needs the rulings: on a public repository the pull request shows only what was
-     ruled to be fixed, so without them a reviewer cannot know a finding was ruled against and raises it again.
-     Nothing of it is posted by this program;
+     and else, and always for the kind first, an empty file. Nothing of it is posted by this program;
    - `rules`, a folder with a copy of each PATH of the table's "rules" under its last name, a file or a whole
      folder.
+
    The folder stays root's until everything in it is the reviewer's user's; it is handed over last.
 5. Runs ARGV in that folder as the row's user, with that user's groups, with no input, under the row's time
    limit. Its environment is HOME (that user's home), USER and LOGNAME (its name), the program's PATH, the
@@ -194,14 +192,14 @@ is kept only when it is the organisation's own:
 - the pull request's own text: its author is a bot whose login stands in the table's "bots". GitHub's answer for
   a pull request does not name the App that opened it, and a bot's login belongs to one App alone, so the table
   names them.
+
 Everything else is left out: any other user, any other bot (a dependency bot's pull request has no text of its
 own in the record), an author GitHub no longer has. A bot is never asked for a permission, and a user is always
 asked, also one who wrote through an App of the organisation: anyone can be handed an App's user sign-in, so the
 App alone proves nothing about a person. This holds on every repository, private ones too.
 
-Round 1 is blind: on a `first` run, of the organisation's own only a bot's and an admin's words are kept, and
-`private.md` is empty. A reviewer's account is no admin, so no reviewer's text of an earlier run or an earlier
-round reaches a round-1 reviewer through the program.
+On a `first` run, the program keeps only text from the organisation's bots and admins, and leaves `private.md`
+empty. A reviewer's account is no admin, so the program passes on no earlier review to that run.
 
 ## How it ends
 
